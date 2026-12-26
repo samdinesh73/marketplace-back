@@ -1,0 +1,803 @@
+import { Router } from 'express';
+import { OrderStatus, Prisma } from '@prisma/client';
+import { z } from 'zod';
+import { prisma } from '../lib/prisma';
+import { authenticate, requireSeller } from '../middleware/auth';
+import { asyncHandler } from '../utils/asyncHandler';
+import { HttpError } from '../middleware/errorHandler';
+import { toSlug } from '../utils/slug';
+import { imageUpload } from '../utils/upload';
+import { syncParentOrderStatus } from '../utils/orderStatus';
+
+const router = Router();
+router.use(authenticate, requireSeller);
+
+function getSellerId(req: Express.Request): number {
+  const id = req.user?.sellerId;
+  if (!id) {
+    throw new HttpError(403, 'Seller profile not found');
+  }
+  return id;
+}
+
+// ---------------- UPLOADS ----------------
+router.post('/upload', imageUpload.single('image'), (req, res) => {
+  if (!req.file) {
+    throw new HttpError(400, 'No image file provided');
+  }
+  res.status(201).json({ url: `/uploads/${req.file.filename}`, filename: req.file.filename });
+});
+
+router.post('/upload-multiple', imageUpload.array('images', 10), (req, res) => {
+  const files = req.files as Express.Multer.File[] | undefined;
+  if (!files || files.length === 0) {
+    throw new HttpError(400, 'No image files provided');
+  }
+  res.status(201).json({ urls: files.map((f) => `/uploads/${f.filename}`) });
+});
+
+// ---------------- SELLER DASHBOARD ----------------
+router.get(
+  '/dashboard',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+
+    const [
+      seller,
+      totalProducts,
+      activeProducts,
+      salesAgg,
+      orderGroupCount,
+      statusGroups,
+      lowStockProducts,
+      recentOrderItems,
+      topOrderItems,
+    ] = await Promise.all([
+      prisma.seller.findUniqueOrThrow({ where: { id: sellerId } }),
+      prisma.product.count({ where: { sellerId } }),
+      prisma.product.count({ where: { sellerId, isActive: true } }),
+      prisma.orderItem.aggregate({
+        where: { sellerId, sellerStatus: { not: 'CANCELLED' } },
+        _sum: { lineTotal: true, commissionAmount: true, sellerEarning: true, quantity: true },
+      }),
+      prisma.orderItem.groupBy({
+        by: ['orderId'],
+        where: { sellerId },
+      }),
+      prisma.orderItem.groupBy({
+        by: ['sellerStatus'],
+        where: { sellerId },
+        _count: { sellerStatus: true },
+      }),
+      prisma.product.findMany({
+        where: { sellerId, stock: { lte: 10 }, isActive: true },
+        orderBy: { stock: 'asc' },
+        take: 6,
+        select: { id: true, name: true, sku: true, stock: true, imageUrl: true, price: true },
+      }),
+      prisma.orderItem.findMany({
+        where: { sellerId },
+        orderBy: { order: { createdAt: 'desc' } },
+        take: 8,
+        include: {
+          order: {
+            select: {
+              id: true,
+              orderNumber: true,
+              createdAt: true,
+              shippingName: true,
+              paymentStatus: true,
+              user: { select: { name: true, email: true } },
+            },
+          },
+        },
+      }),
+      prisma.orderItem.groupBy({
+        by: ['productId', 'productName'],
+        where: { sellerId, sellerStatus: { not: 'CANCELLED' } },
+        _sum: { quantity: true, lineTotal: true, sellerEarning: true },
+        orderBy: { _sum: { lineTotal: 'desc' } },
+        take: 5,
+      }),
+    ]);
+
+    const sevenDaysAgo = new Date();
+    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
+    sevenDaysAgo.setHours(0, 0, 0, 0);
+
+    const recentSalesItems = await prisma.orderItem.findMany({
+      where: {
+        sellerId,
+        sellerStatus: { not: 'CANCELLED' },
+        order: { createdAt: { gte: sevenDaysAgo } },
+      },
+      select: {
+        lineTotal: true,
+        sellerEarning: true,
+        order: { select: { createdAt: true } },
+      },
+    });
+
+    const dailyMap = new Map<string, number>();
+    for (let i = 0; i < 7; i++) {
+      const d = new Date(sevenDaysAgo);
+      d.setDate(sevenDaysAgo.getDate() + i);
+      dailyMap.set(d.toISOString().slice(0, 10), 0);
+    }
+
+    for (const item of recentSalesItems) {
+      const key = item.order.createdAt.toISOString().slice(0, 10);
+      dailyMap.set(
+        key,
+        Number(((dailyMap.get(key) ?? 0) + Number(item.sellerEarning || item.lineTotal)).toFixed(2))
+      );
+    }
+
+    res.json({
+      seller: {
+        id: seller.id,
+        storeName: seller.storeName,
+        storeSlug: seller.storeSlug,
+        status: seller.status,
+        isVerified: seller.isVerified,
+        commissionRate: Number(seller.commissionRate),
+      },
+      kpis: {
+        grossRevenue: Number(salesAgg._sum.lineTotal ?? 0),
+        platformCommission: Number(salesAgg._sum.commissionAmount ?? 0),
+        netEarnings: Number(salesAgg._sum.sellerEarning ?? 0),
+        unitsSold: salesAgg._sum.quantity ?? 0,
+        totalOrders: orderGroupCount.length,
+        totalProducts,
+        activeProducts,
+      },
+      itemsByStatus: statusGroups.map((s) => ({
+        status: s.sellerStatus,
+        count: s._count.sellerStatus,
+      })),
+      lowStockProducts: lowStockProducts.map((p) => ({
+        ...p,
+        price: Number(p.price),
+      })),
+      recentItems: recentOrderItems.map((item) => ({
+        id: item.id,
+        orderId: item.orderId,
+        orderNumber: item.order.orderNumber,
+        createdAt: item.order.createdAt,
+        customerName: item.order.user?.name ?? item.order.shippingName,
+        productName: item.productName,
+        variantName: item.variantName,
+        quantity: item.quantity,
+        lineTotal: Number(item.lineTotal),
+        sellerEarning: Number(item.sellerEarning),
+        commissionAmount: Number(item.commissionAmount),
+        sellerStatus: item.sellerStatus,
+        paymentStatus: item.order.paymentStatus,
+      })),
+      topProducts: topOrderItems.map((item) => ({
+        productId: item.productId,
+        productName: item.productName,
+        unitsSold: item._sum.quantity ?? 0,
+        revenue: Number(item._sum.lineTotal ?? 0),
+        netEarnings: Number(item._sum.sellerEarning ?? 0),
+      })),
+      salesTrend: Array.from(dailyMap.entries()).map(([date, revenue]) => ({
+        date,
+        revenue,
+      })),
+    });
+  })
+);
+
+// ---------------- REFERENCE DATA ----------------
+router.get(
+  '/categories',
+  asyncHandler(async (_req, res) => {
+    const categories = await prisma.category.findMany({
+      where: { isActive: true },
+      orderBy: { name: 'asc' },
+      select: { id: true, name: true, slug: true, description: true, imageUrl: true },
+    });
+    res.json({ categories });
+  })
+);
+
+router.get(
+  '/variations/attributes',
+  asyncHandler(async (_req, res) => {
+    const attributes = await prisma.variationAttribute.findMany({
+      orderBy: { name: 'asc' },
+    });
+    res.json({ attributes });
+  })
+);
+
+// ---------------- PRODUCTS (SCOPED TO SELLER) ----------------
+const variantInputSchema = z.object({
+  id: z.number().int().positive().optional(),
+  name: z.string().trim().min(1).max(120),
+  attributes: z.record(z.string()).optional().nullable(),
+  sku: z.string().trim().min(2).max(80),
+  price: z.number().positive(),
+  compareAtPrice: z.number().positive().optional().nullable(),
+  stock: z.number().int().min(0).default(0),
+  imageUrl: z.string().trim().max(500).optional().nullable(),
+  gallery: z.array(z.string().trim()).optional().nullable(),
+  isActive: z.boolean().default(true),
+});
+
+const productSchema = z.object({
+  name: z.string().trim().min(2).max(180),
+  slug: z.string().trim().optional(),
+  sku: z.string().trim().min(2).max(80),
+  description: z.string().trim().min(5),
+  price: z.number().positive(),
+  compareAtPrice: z.number().positive().optional().nullable(),
+  stock: z.number().int().min(0),
+  imageUrl: z.string().trim().min(1).max(500),
+  gallery: z.array(z.string().trim()).optional().nullable(),
+  brand: z.string().trim().max(100).optional().nullable(),
+  isActive: z.boolean().default(true),
+  categoryId: z.number().int().positive(),
+  variants: z.array(variantInputSchema).optional(),
+});
+
+router.get(
+  '/products',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const categoryId = req.query.categoryId ? Number(req.query.categoryId) : undefined;
+
+    const where: Prisma.ProductWhereInput = { sellerId };
+    if (search) {
+      where.OR = [
+        { name: { contains: search } },
+        { sku: { contains: search } },
+        { brand: { contains: search } },
+      ];
+    }
+    if (categoryId && !Number.isNaN(categoryId)) {
+      where.categoryId = categoryId;
+    }
+
+    const products = await prisma.product.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      include: {
+        category: { select: { id: true, name: true, slug: true } },
+        variants: { orderBy: { id: 'asc' } },
+      },
+    });
+
+    res.json({
+      products: products.map((p) => ({
+        ...p,
+        price: Number(p.price),
+        compareAtPrice: p.compareAtPrice ? Number(p.compareAtPrice) : null,
+        variants: p.variants.map((v) => ({
+          ...v,
+          price: Number(v.price),
+          compareAtPrice: v.compareAtPrice ? Number(v.compareAtPrice) : null,
+        })),
+      })),
+    });
+  })
+);
+
+router.post(
+  '/products',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const data = productSchema.parse(req.body);
+    let slug = data.slug && data.slug.length > 0 ? toSlug(data.slug) : toSlug(data.name);
+
+    const existingSlug = await prisma.product.findUnique({ where: { slug } });
+    if (existingSlug) {
+      slug = `${slug}-${Date.now().toString(36).slice(-4)}`;
+    }
+
+    const product = await prisma.product.create({
+      data: {
+        name: data.name,
+        slug,
+        sku: data.sku.toUpperCase(),
+        description: data.description,
+        price: data.price,
+        compareAtPrice: data.compareAtPrice ?? null,
+        stock: data.stock,
+        imageUrl: data.imageUrl,
+        gallery: data.gallery && data.gallery.length > 0 ? data.gallery : [data.imageUrl],
+        brand: data.brand ?? req.user?.sellerStoreName ?? null,
+        isFeatured: false,
+        isActive: data.isActive,
+        categoryId: data.categoryId,
+        sellerId,
+        ...(data.variants && data.variants.length > 0
+          ? {
+              variants: {
+                create: data.variants.map((v) => ({
+                  name: v.name,
+                  attributes: v.attributes ?? Prisma.JsonNull,
+                  sku: v.sku.toUpperCase(),
+                  price: v.price,
+                  compareAtPrice: v.compareAtPrice ?? null,
+                  stock: v.stock,
+                  imageUrl: v.imageUrl ?? null,
+                  gallery: v.gallery && v.gallery.length > 0 ? v.gallery : Prisma.JsonNull,
+                  isActive: v.isActive,
+                })),
+              },
+            }
+          : {}),
+      },
+      include: {
+        category: { select: { id: true, name: true, slug: true } },
+        variants: { orderBy: { id: 'asc' } },
+      },
+    });
+
+    res.status(201).json({
+      product: {
+        ...product,
+        price: Number(product.price),
+        compareAtPrice: product.compareAtPrice ? Number(product.compareAtPrice) : null,
+        variants: product.variants.map((v) => ({
+          ...v,
+          price: Number(v.price),
+          compareAtPrice: v.compareAtPrice ? Number(v.compareAtPrice) : null,
+        })),
+      },
+    });
+  })
+);
+
+router.put(
+  '/products/:id',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const id = Number(req.params.id);
+    const data = productSchema.parse(req.body);
+
+    const existing = await prisma.product.findFirst({ where: { id, sellerId } });
+    if (!existing) {
+      throw new HttpError(404, 'Product not found in your store');
+    }
+
+    const slug = data.slug && data.slug.length > 0 ? toSlug(data.slug) : toSlug(data.name);
+
+    const product = await prisma.$transaction(async (tx) => {
+      await tx.product.update({
+        where: { id },
+        data: {
+          name: data.name,
+          slug,
+          sku: data.sku.toUpperCase(),
+          description: data.description,
+          price: data.price,
+          compareAtPrice: data.compareAtPrice ?? null,
+          stock: data.stock,
+          imageUrl: data.imageUrl,
+          gallery: data.gallery && data.gallery.length > 0 ? data.gallery : [data.imageUrl],
+          brand: data.brand ?? null,
+          isActive: data.isActive,
+          categoryId: data.categoryId,
+        },
+      });
+
+      if (data.variants !== undefined) {
+        const keepIds = data.variants
+          .map((v) => v.id)
+          .filter((vid): vid is number => typeof vid === 'number');
+
+        await tx.productVariant.deleteMany({
+          where: {
+            productId: id,
+            ...(keepIds.length > 0 ? { id: { notIn: keepIds } } : {}),
+          },
+        });
+
+        for (const v of data.variants) {
+          if (v.id) {
+            await tx.productVariant.updateMany({
+              where: { id: v.id, productId: id },
+              data: {
+                name: v.name,
+                attributes: v.attributes ?? Prisma.JsonNull,
+                sku: v.sku.toUpperCase(),
+                price: v.price,
+                compareAtPrice: v.compareAtPrice ?? null,
+                stock: v.stock,
+                imageUrl: v.imageUrl ?? null,
+                gallery: v.gallery && v.gallery.length > 0 ? v.gallery : Prisma.JsonNull,
+                isActive: v.isActive,
+              },
+            });
+          } else {
+            await tx.productVariant.create({
+              data: {
+                productId: id,
+                name: v.name,
+                attributes: v.attributes ?? Prisma.JsonNull,
+                sku: v.sku.toUpperCase(),
+                price: v.price,
+                compareAtPrice: v.compareAtPrice ?? null,
+                stock: v.stock,
+                imageUrl: v.imageUrl ?? null,
+                gallery: v.gallery && v.gallery.length > 0 ? v.gallery : Prisma.JsonNull,
+                isActive: v.isActive,
+              },
+            });
+          }
+        }
+      }
+
+      return tx.product.findUniqueOrThrow({
+        where: { id },
+        include: {
+          category: { select: { id: true, name: true, slug: true } },
+          variants: { orderBy: { id: 'asc' } },
+        },
+      });
+    });
+
+    res.json({
+      product: {
+        ...product,
+        price: Number(product.price),
+        compareAtPrice: product.compareAtPrice ? Number(product.compareAtPrice) : null,
+        variants: product.variants.map((v) => ({
+          ...v,
+          price: Number(v.price),
+          compareAtPrice: v.compareAtPrice ? Number(v.compareAtPrice) : null,
+        })),
+      },
+    });
+  })
+);
+
+router.patch(
+  '/products/:id/stock',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const id = Number(req.params.id);
+    const { stock } = z.object({ stock: z.number().int().min(0) }).parse(req.body);
+
+    const existing = await prisma.product.findFirst({ where: { id, sellerId } });
+    if (!existing) {
+      throw new HttpError(404, 'Product not found in your store');
+    }
+
+    const product = await prisma.product.update({
+      where: { id },
+      data: { stock },
+    });
+    res.json({ product: { ...product, price: Number(product.price) } });
+  })
+);
+
+router.delete(
+  '/products/:id',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const id = Number(req.params.id);
+
+    const existing = await prisma.product.findFirst({ where: { id, sellerId } });
+    if (!existing) {
+      throw new HttpError(404, 'Product not found in your store');
+    }
+
+    const orderItemCount = await prisma.orderItem.count({ where: { productId: id } });
+    if (orderItemCount > 0) {
+      const archived = await prisma.product.update({
+        where: { id },
+        data: { isActive: false },
+      });
+      res.json({
+        archived: true,
+        message: 'Product has order history, so it was archived instead of deleted.',
+        product: archived,
+      });
+      return;
+    }
+
+    await prisma.product.delete({ where: { id } });
+    res.json({ deleted: true });
+  })
+);
+
+// ---------------- ORDERS (SELLER-SCOPED LINE ITEMS) ----------------
+router.get(
+  '/orders',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const status = typeof req.query.status === 'string' ? req.query.status : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+
+    const where: Prisma.OrderItemWhereInput = { sellerId };
+    if (status && status !== 'ALL') {
+      where.sellerStatus = status as OrderStatus;
+    }
+    if (search) {
+      where.OR = [
+        { productName: { contains: search } },
+        { order: { orderNumber: { contains: search } } },
+        { order: { shippingName: { contains: search } } },
+        { order: { user: { email: { contains: search } } } },
+      ];
+    }
+
+    const items = await prisma.orderItem.findMany({
+      where,
+      orderBy: { order: { createdAt: 'desc' } },
+      include: {
+        order: {
+          select: {
+            id: true,
+            orderNumber: true,
+            status: true,
+            paymentStatus: true,
+            paymentMethod: true,
+            shippingName: true,
+            shippingPhone: true,
+            shippingAddress: true,
+            shippingCity: true,
+            shippingState: true,
+            shippingPostal: true,
+            shippingCountry: true,
+            notes: true,
+            createdAt: true,
+            user: { select: { id: true, name: true, email: true } },
+          },
+        },
+      },
+    });
+
+    res.json({
+      items: items.map((item) => ({
+        id: item.id,
+        orderId: item.orderId,
+        productId: item.productId,
+        variantId: item.variantId,
+        variantName: item.variantName,
+        productName: item.productName,
+        productImage: item.productImage,
+        unitPrice: Number(item.unitPrice),
+        quantity: item.quantity,
+        lineTotal: Number(item.lineTotal),
+        sellerStatus: item.sellerStatus,
+        commissionRate: Number(item.commissionRate),
+        commissionAmount: Number(item.commissionAmount),
+        sellerEarning: Number(item.sellerEarning),
+        order: item.order,
+      })),
+    });
+  })
+);
+
+router.patch(
+  '/orders/:itemId/status',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const itemId = Number(req.params.itemId);
+    const { status } = z.object({ status: z.nativeEnum(OrderStatus) }).parse(req.body);
+
+    const existing = await prisma.orderItem.findFirst({
+      where: { id: itemId, sellerId },
+    });
+
+    if (!existing) {
+      throw new HttpError(404, 'Order item not found in your store');
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      if (existing.sellerStatus !== 'CANCELLED' && status === 'CANCELLED') {
+        if (existing.variantId) {
+          await tx.productVariant.update({
+            where: { id: existing.variantId },
+            data: { stock: { increment: existing.quantity } },
+          });
+        } else {
+          await tx.product.update({
+            where: { id: existing.productId },
+            data: { stock: { increment: existing.quantity } },
+          });
+        }
+      } else if (existing.sellerStatus === 'CANCELLED' && status !== 'CANCELLED') {
+        if (existing.variantId) {
+          const v = await tx.productVariant.findUnique({ where: { id: existing.variantId } });
+          if (!v || v.stock < existing.quantity) {
+            throw new HttpError(400, `Insufficient stock to reopen ${existing.productName}`);
+          }
+          await tx.productVariant.update({
+            where: { id: existing.variantId },
+            data: { stock: { decrement: existing.quantity } },
+          });
+        } else {
+          const p = await tx.product.findUnique({ where: { id: existing.productId } });
+          if (!p || p.stock < existing.quantity) {
+            throw new HttpError(400, `Insufficient stock to reopen ${existing.productName}`);
+          }
+          await tx.product.update({
+            where: { id: existing.productId },
+            data: { stock: { decrement: existing.quantity } },
+          });
+        }
+      }
+
+      const updatedItem = await tx.orderItem.update({
+        where: { id: itemId },
+        data: { sellerStatus: status },
+      });
+
+      const orderStatus = await syncParentOrderStatus(tx, existing.orderId);
+      return { updatedItem, orderStatus };
+    });
+
+    res.json({
+      item: {
+        ...result.updatedItem,
+        unitPrice: Number(result.updatedItem.unitPrice),
+        lineTotal: Number(result.updatedItem.lineTotal),
+        commissionRate: Number(result.updatedItem.commissionRate),
+        commissionAmount: Number(result.updatedItem.commissionAmount),
+        sellerEarning: Number(result.updatedItem.sellerEarning),
+      },
+      orderStatus: result.orderStatus,
+    });
+  })
+);
+
+// ---------------- SELLER COUPONS ----------------
+const couponSchema = z.object({
+  code: z.string().trim().min(2).max(50).toUpperCase(),
+  description: z.string().trim().max(255).optional().nullable(),
+  discountType: z.enum(['PERCENTAGE', 'FIXED']),
+  discountValue: z.number().positive(),
+  minOrderAmount: z.number().min(0).default(0),
+  maxUses: z.number().int().positive().optional().nullable(),
+  isActive: z.boolean().default(true),
+  expiresAt: z.string().optional().nullable(),
+});
+
+router.get(
+  '/coupons',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const coupons = await prisma.coupon.findMany({
+      where: { sellerId },
+      orderBy: { createdAt: 'desc' },
+    });
+    res.json({
+      coupons: coupons.map((c) => ({
+        ...c,
+        discountValue: Number(c.discountValue),
+        minOrderAmount: Number(c.minOrderAmount),
+      })),
+    });
+  })
+);
+
+router.post(
+  '/coupons',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const data = couponSchema.parse(req.body);
+    const coupon = await prisma.coupon.create({
+      data: {
+        code: data.code,
+        description: data.description ?? null,
+        discountType: data.discountType,
+        discountValue: data.discountValue,
+        minOrderAmount: data.minOrderAmount,
+        maxUses: data.maxUses ?? null,
+        isActive: data.isActive,
+        expiresAt: data.expiresAt ? new Date(data.expiresAt) : null,
+        sellerId,
+      },
+    });
+    res.status(201).json({
+      coupon: {
+        ...coupon,
+        discountValue: Number(coupon.discountValue),
+        minOrderAmount: Number(coupon.minOrderAmount),
+      },
+    });
+  })
+);
+
+router.put(
+  '/coupons/:id',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const id = Number(req.params.id);
+    const existing = await prisma.coupon.findFirst({ where: { id, sellerId } });
+    if (!existing) {
+      throw new HttpError(404, 'Coupon not found in your store');
+    }
+    const data = couponSchema.parse(req.body);
+    const coupon = await prisma.coupon.update({
+      where: { id },
+      data: {
+        code: data.code,
+        description: data.description ?? null,
+        discountType: data.discountType,
+        discountValue: data.discountValue,
+        minOrderAmount: data.minOrderAmount,
+        maxUses: data.maxUses ?? null,
+        isActive: data.isActive,
+        expiresAt: data.expiresAt ? new Date(data.expiresAt) : null,
+      },
+    });
+    res.json({
+      coupon: {
+        ...coupon,
+        discountValue: Number(coupon.discountValue),
+        minOrderAmount: Number(coupon.minOrderAmount),
+      },
+    });
+  })
+);
+
+router.delete(
+  '/coupons/:id',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const id = Number(req.params.id);
+    const existing = await prisma.coupon.findFirst({ where: { id, sellerId } });
+    if (!existing) {
+      throw new HttpError(404, 'Coupon not found in your store');
+    }
+    await prisma.coupon.delete({ where: { id } });
+    res.json({ deleted: true });
+  })
+);
+
+// ---------------- SELLER STORE PROFILE ----------------
+const sellerProfileSchema = z.object({
+  storeName: z.string().trim().min(2).max(120),
+  description: z.string().trim().max(1000).optional().nullable(),
+  logoUrl: z.string().trim().max(500).optional().nullable(),
+  bannerUrl: z.string().trim().max(500).optional().nullable(),
+  supportEmail: z.string().trim().email().optional().nullable(),
+  supportPhone: z.string().trim().max(30).optional().nullable(),
+  address: z.string().trim().max(500).optional().nullable(),
+  city: z.string().trim().max(100).optional().nullable(),
+  state: z.string().trim().max(100).optional().nullable(),
+  postalCode: z.string().trim().max(20).optional().nullable(),
+  country: z.string().trim().max(100).optional().nullable(),
+});
+
+router.get(
+  '/profile',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const seller = await prisma.seller.findUniqueOrThrow({ where: { id: sellerId } });
+    res.json({
+      seller: {
+        ...seller,
+        commissionRate: Number(seller.commissionRate),
+      },
+    });
+  })
+);
+
+router.put(
+  '/profile',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const data = sellerProfileSchema.parse(req.body);
+    const seller = await prisma.seller.update({
+      where: { id: sellerId },
+      data,
+    });
+    res.json({
+      seller: {
+        ...seller,
+        commissionRate: Number(seller.commissionRate),
+      },
+    });
+  })
+);
+
+export default router;
