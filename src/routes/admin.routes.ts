@@ -11,6 +11,20 @@ import { toSlug } from '../utils/slug';
 import { parseCsvRecords, SAMPLE_PRODUCTS_CSV, serializeProductsToCsv } from '../utils/csv';
 import { env } from '../config/env';
 import { imageUpload } from '../utils/upload';
+import {
+  assertNotAutoCategory,
+  AutoCategoryResult,
+  getAutoCategoryCounts,
+  getAutoCategoryMessage,
+  isAutoCategorySlug,
+  resolveAutoCategory,
+} from '../utils/autoCategories';
+import {
+  generateSettlementRef,
+  getSettlementCutoffDate,
+  getSettlementEligibleDate,
+  SETTLEMENT_HOLD_DAYS,
+} from '../utils/settlements';
 
 const router = Router();
 router.use(authenticate, requireAdmin);
@@ -205,7 +219,7 @@ router.get(
 const variantInputSchema = z.object({
   id: z.number().int().positive().optional(),
   name: z.string().trim().min(1).max(120),
-  attributes: z.record(z.string()).optional().nullable(),
+  attributes: z.record(z.string(), z.string()).optional().nullable(),
   sku: z.string().trim().min(2).max(80),
   price: z.number().positive(),
   compareAtPrice: z.number().positive().optional().nullable(),
@@ -255,22 +269,61 @@ router.get(
         { brand: { contains: search } },
       ];
     }
+    const paginate = req.query.page !== undefined || req.query.limit !== undefined;
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 10) || 10));
+
+    let autoResult: AutoCategoryResult | null = null;
     if (categoryId && !Number.isNaN(categoryId)) {
-      where.categoryId = categoryId;
+      const cat = await prisma.category.findUnique({
+        where: { id: categoryId },
+        select: { slug: true },
+      });
+      if (isAutoCategorySlug(cat?.slug)) {
+        autoResult = await resolveAutoCategory(cat.slug, { publicOnly: false });
+        if (autoResult.ids.length === 0) {
+          res.json({
+            products: [],
+            pagination: { page, limit, total: 0, totalPages: 1 },
+          });
+          return;
+        }
+        where.id = {
+          in:
+            selectedIds.length > 0
+              ? selectedIds.filter((id) => autoResult!.ids.includes(id))
+              : autoResult.ids,
+        };
+      } else {
+        where.categoryId = categoryId;
+      }
     }
 
-    const products = await prisma.product.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      include: {
-        category: { select: { id: true, name: true, slug: true } },
-        seller: { select: { id: true, storeName: true, storeSlug: true, isVerified: true } },
-        variants: { orderBy: { id: 'asc' } },
-      },
-    });
+    const useDbPagination = paginate && !autoResult;
 
-    res.json({
-      products: products.map((p) => ({
+    const [total, products] = await Promise.all([
+      prisma.product.count({ where }),
+      prisma.product.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        ...(useDbPagination
+          ? {
+              skip: (page - 1) * limit,
+              take: limit,
+            }
+          : {}),
+        include: {
+          category: { select: { id: true, name: true, slug: true } },
+          seller: { select: { id: true, storeName: true, storeSlug: true, isVerified: true } },
+          variants: { orderBy: { id: 'asc' } },
+        },
+      }),
+    ]);
+
+    const formatted = products.map((p) => {
+      const unitsSold = autoResult?.unitsSoldMap.get(p.id);
+      const discountPercent = autoResult?.discountMap.get(p.id);
+      return {
         ...p,
         price: Number(p.price),
         compareAtPrice: p.compareAtPrice ? Number(p.compareAtPrice) : null,
@@ -279,7 +332,31 @@ router.get(
           price: Number(v.price),
           compareAtPrice: v.compareAtPrice ? Number(v.compareAtPrice) : null,
         })),
-      })),
+        ...(unitsSold !== undefined ? { unitsSold } : {}),
+        ...(discountPercent !== undefined ? { discountPercent } : {}),
+      };
+    });
+
+    if (autoResult) {
+      const orderIndexMap = new Map(autoResult.ids.map((id, idx) => [id, idx]));
+      formatted.sort(
+        (a, b) => (orderIndexMap.get(a.id) ?? 9999) - (orderIndexMap.get(b.id) ?? 9999)
+      );
+    }
+
+    const finalProducts =
+      paginate && autoResult
+        ? formatted.slice((page - 1) * limit, page * limit)
+        : formatted;
+
+    res.json({
+      products: finalProducts,
+      pagination: {
+        page,
+        limit: paginate ? limit : Math.max(1, total),
+        total,
+        totalPages: paginate ? Math.max(1, Math.ceil(total / limit)) : 1,
+      },
     });
   })
 );
@@ -288,6 +365,7 @@ router.post(
   '/products',
   asyncHandler(async (req, res) => {
     const data = productSchema.parse(req.body);
+    await assertNotAutoCategory(data.categoryId);
     const slug = data.slug && data.slug.length > 0 ? toSlug(data.slug) : toSlug(data.name);
 
     const product = await prisma.product.create({
@@ -351,6 +429,7 @@ router.put(
   asyncHandler(async (req, res) => {
     const id = Number(req.params.id);
     const data = productSchema.parse(req.body);
+    await assertNotAutoCategory(data.categoryId);
     const slug = data.slug && data.slug.length > 0 ? toSlug(data.slug) : toSlug(data.name);
 
     const product = await prisma.$transaction(async (tx) => {
@@ -597,6 +676,10 @@ router.post(
         const isActive = parseBoolCell(row.isActive, true);
 
         const catSlug = toSlug(categoryInput) || 'general';
+        if (isAutoCategorySlug(catSlug)) {
+          errors.push(`Row ${rowNum}: ${getAutoCategoryMessage(catSlug)}`);
+          continue;
+        }
         let category = await prisma.category.findFirst({
           where: {
             OR: [{ slug: catSlug }, { name: categoryInput }],
@@ -879,11 +962,21 @@ const categorySchema = z.object({
 router.get(
   '/categories',
   asyncHandler(async (_req, res) => {
-    const categories = await prisma.category.findMany({
-      orderBy: { name: 'asc' },
-      include: { _count: { select: { products: true } } },
+    const [categories, autoCounts] = await Promise.all([
+      prisma.category.findMany({
+        orderBy: { name: 'asc' },
+        include: { _count: { select: { products: true } } },
+      }),
+      getAutoCategoryCounts({ publicOnly: false }),
+    ]);
+
+    res.json({
+      categories: categories.map((cat) =>
+        isAutoCategorySlug(cat.slug)
+          ? { ...cat, _count: { ...cat._count, products: autoCounts[cat.slug] } }
+          : cat
+      ),
     });
-    res.json({ categories });
   })
 );
 
@@ -1643,6 +1736,288 @@ router.delete(
     await prisma.seller.delete({ where: { id } });
     await prisma.user.update({ where: { id: seller.userId }, data: { role: 'CUSTOMER' } });
     res.json({ deleted: true });
+  })
+);
+
+// ---------------- SETTLEMENTS (3-DAY PAYOUT WINDOW) ----------------
+router.get(
+  '/settlements',
+  asyncHandler(async (_req, res) => {
+    const now = new Date();
+    const cutoff = getSettlementCutoffDate(now);
+
+    const [unsettledItems, history] = await Promise.all([
+      prisma.orderItem.findMany({
+        where: {
+          sellerId: { not: null },
+          sellerStatus: { not: 'CANCELLED' },
+          settledAt: null,
+          order: { status: { not: 'CANCELLED' } },
+        },
+        include: {
+          seller: {
+            select: {
+              id: true,
+              storeName: true,
+              storeSlug: true,
+              isVerified: true,
+              commissionRate: true,
+              user: { select: { name: true, email: true, phone: true } },
+            },
+          },
+          order: {
+            select: {
+              id: true,
+              orderNumber: true,
+              createdAt: true,
+              paymentStatus: true,
+              paymentMethod: true,
+            },
+          },
+        },
+        orderBy: { order: { createdAt: 'asc' } },
+      }),
+      prisma.settlement.findMany({
+        orderBy: { settledAt: 'desc' },
+        take: 100,
+        include: {
+          seller: {
+            select: {
+              id: true,
+              storeName: true,
+              storeSlug: true,
+              user: { select: { name: true, email: true } },
+            },
+          },
+        },
+      }),
+    ]);
+
+    type GroupedBucket = {
+      seller: {
+        id: number;
+        storeName: string;
+        storeSlug: string;
+        isVerified: boolean;
+        commissionRate: number;
+        ownerName: string;
+        ownerEmail: string;
+        ownerPhone?: string | null;
+      };
+      amount: number;
+      commissionTotal: number;
+      grossTotal: number;
+      itemCount: number;
+      targetDate: Date;
+      items: {
+        id: number;
+        orderId: number;
+        orderNumber: string;
+        orderDate: Date;
+        eligibleAt: Date;
+        productName: string;
+        variantName: string | null;
+        quantity: number;
+        lineTotal: number;
+        commissionRate: number;
+        commissionAmount: number;
+        sellerEarning: number;
+        sellerStatus: OrderStatus;
+        paymentStatus: PaymentStatus;
+      }[];
+    };
+
+    const dueMap = new Map<number, GroupedBucket>();
+    const upcomingMap = new Map<number, GroupedBucket>();
+
+    let totalDueAmount = 0;
+    let dueItemCount = 0;
+    let totalUpcomingAmount = 0;
+    let upcomingItemCount = 0;
+
+    for (const item of unsettledItems) {
+      if (!item.seller) continue;
+      const eligibleAt = getSettlementEligibleDate(item.order.createdAt);
+      const isDue = item.order.createdAt <= cutoff;
+      const lineTotal = Number(item.lineTotal);
+      const commissionAmount = Number(item.commissionAmount);
+      const sellerEarning = Number(item.sellerEarning);
+
+      const map = isDue ? dueMap : upcomingMap;
+      if (isDue) {
+        totalDueAmount += sellerEarning;
+        dueItemCount += 1;
+      } else {
+        totalUpcomingAmount += sellerEarning;
+        upcomingItemCount += 1;
+      }
+
+      let bucket = map.get(item.seller.id);
+      if (!bucket) {
+        bucket = {
+          seller: {
+            id: item.seller.id,
+            storeName: item.seller.storeName,
+            storeSlug: item.seller.storeSlug,
+            isVerified: item.seller.isVerified,
+            commissionRate: Number(item.seller.commissionRate),
+            ownerName: item.seller.user.name,
+            ownerEmail: item.seller.user.email,
+            ownerPhone: item.seller.user.phone,
+          },
+          amount: 0,
+          commissionTotal: 0,
+          grossTotal: 0,
+          itemCount: 0,
+          targetDate: eligibleAt,
+          items: [],
+        };
+        map.set(item.seller.id, bucket);
+      }
+
+      bucket.amount = Number((bucket.amount + sellerEarning).toFixed(2));
+      bucket.commissionTotal = Number((bucket.commissionTotal + commissionAmount).toFixed(2));
+      bucket.grossTotal = Number((bucket.grossTotal + lineTotal).toFixed(2));
+      bucket.itemCount += 1;
+      if (eligibleAt < bucket.targetDate) {
+        bucket.targetDate = eligibleAt;
+      }
+      bucket.items.push({
+        id: item.id,
+        orderId: item.orderId,
+        orderNumber: item.order.orderNumber,
+        orderDate: item.order.createdAt,
+        eligibleAt,
+        productName: item.productName,
+        variantName: item.variantName,
+        quantity: item.quantity,
+        lineTotal,
+        commissionRate: Number(item.commissionRate),
+        commissionAmount,
+        sellerEarning,
+        sellerStatus: item.sellerStatus,
+        paymentStatus: item.order.paymentStatus,
+      });
+    }
+
+    const totalSettledAmount = Number(
+      history.reduce((sum, s) => sum + Number(s.amount), 0).toFixed(2)
+    );
+
+    res.json({
+      summary: {
+        holdDays: SETTLEMENT_HOLD_DAYS,
+        totalDueAmount: Number(totalDueAmount.toFixed(2)),
+        dueSellerCount: dueMap.size,
+        dueItemCount,
+        totalUpcomingAmount: Number(totalUpcomingAmount.toFixed(2)),
+        upcomingSellerCount: upcomingMap.size,
+        upcomingItemCount,
+        totalSettledAmount,
+        settledCount: history.length,
+      },
+      dueBySeller: Array.from(dueMap.values()).sort((a, b) => b.amount - a.amount),
+      upcomingBySeller: Array.from(upcomingMap.values()).sort(
+        (a, b) => a.targetDate.getTime() - b.targetDate.getTime()
+      ),
+      history: history.map((s) => ({
+        id: s.id,
+        settlementRef: s.settlementRef,
+        sellerId: s.sellerId,
+        storeName: s.seller.storeName,
+        storeSlug: s.seller.storeSlug,
+        ownerEmail: s.seller.user.email,
+        amount: Number(s.amount),
+        commissionTotal: Number(s.commissionTotal),
+        grossTotal: Number(s.grossTotal),
+        itemCount: s.itemCount,
+        paymentRef: s.paymentRef,
+        notes: s.notes,
+        settledAt: s.settledAt,
+      })),
+    });
+  })
+);
+
+const settleSellerSchema = z.object({
+  sellerId: z.number().int().positive(),
+  itemIds: z.array(z.number().int().positive()).optional(),
+  paymentRef: z.string().trim().max(100).optional().nullable(),
+  notes: z.string().trim().max(500).optional().nullable(),
+});
+
+router.post(
+  '/settlements/settle',
+  asyncHandler(async (req, res) => {
+    const data = settleSellerSchema.parse(req.body);
+    const cutoff = getSettlementCutoffDate();
+
+    const settlement = await prisma.$transaction(async (tx) => {
+      const items = await tx.orderItem.findMany({
+        where: {
+          sellerId: data.sellerId,
+          sellerStatus: { not: 'CANCELLED' },
+          settledAt: null,
+          order: {
+            status: { not: 'CANCELLED' },
+            createdAt: { lte: cutoff },
+          },
+          ...(data.itemIds && data.itemIds.length > 0 ? { id: { in: data.itemIds } } : {}),
+        },
+      });
+
+      if (items.length === 0) {
+        throw new HttpError(
+          400,
+          `No eligible unsettled items found (orders become eligible ${SETTLEMENT_HOLD_DAYS} days after placement).`
+        );
+      }
+
+      const grossTotal = Number(
+        items.reduce((sum, i) => sum + Number(i.lineTotal), 0).toFixed(2)
+      );
+      const commissionTotal = Number(
+        items.reduce((sum, i) => sum + Number(i.commissionAmount), 0).toFixed(2)
+      );
+      const amount = Number(
+        items.reduce((sum, i) => sum + Number(i.sellerEarning), 0).toFixed(2)
+      );
+      const now = new Date();
+
+      const created = await tx.settlement.create({
+        data: {
+          settlementRef: generateSettlementRef(),
+          sellerId: data.sellerId,
+          amount,
+          commissionTotal,
+          grossTotal,
+          itemCount: items.length,
+          paymentRef: data.paymentRef || null,
+          notes: data.notes || null,
+          settledById: req.user!.id,
+          settledAt: now,
+        },
+      });
+
+      await tx.orderItem.updateMany({
+        where: { id: { in: items.map((i) => i.id) } },
+        data: {
+          settlementId: created.id,
+          settledAt: now,
+        },
+      });
+
+      return created;
+    });
+
+    res.status(201).json({
+      settlement: {
+        ...settlement,
+        amount: Number(settlement.amount),
+        commissionTotal: Number(settlement.commissionTotal),
+        grossTotal: Number(settlement.grossTotal),
+      },
+    });
   })
 );
 

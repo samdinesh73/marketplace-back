@@ -6,6 +6,11 @@ import { asyncHandler } from '../utils/asyncHandler';
 import { authenticate } from '../middleware/auth';
 import { HttpError } from '../middleware/errorHandler';
 import { imageUpload } from '../utils/upload';
+import {
+  AutoCategoryResult,
+  isAutoCategorySlug,
+  resolveAutoCategory,
+} from '../utils/autoCategories';
 
 function normalizeReviewImages(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
@@ -56,7 +61,24 @@ router.get(
       ];
     }
 
-    if (category) {
+    let autoResult: AutoCategoryResult | null = null;
+
+    if (isAutoCategorySlug(category)) {
+      autoResult = await resolveAutoCategory(category, { publicOnly: true });
+      if (autoResult.ids.length === 0) {
+        res.json({
+          products: [],
+          pagination: {
+            page,
+            limit,
+            total: 0,
+            totalPages: 1,
+          },
+        });
+        return;
+      }
+      where.id = { in: autoResult.ids };
+    } else if (category) {
       where.category = { slug: category, isActive: true };
     }
 
@@ -85,13 +107,22 @@ router.get(
     if (sort === 'price_desc') orderBy = { price: 'desc' };
     if (sort === 'name_asc') orderBy = { name: 'asc' };
 
+    const preserveAutoOrder = Boolean(autoResult && sort === 'newest');
+    const orderIndexMap = preserveAutoOrder
+      ? new Map(autoResult!.ids.map((id, idx) => [id, idx]))
+      : null;
+
     const [total, products] = await Promise.all([
       prisma.product.count({ where }),
       prisma.product.findMany({
         where,
         orderBy,
-        skip: (page - 1) * limit,
-        take: limit,
+        ...(preserveAutoOrder
+          ? {}
+          : {
+              skip: (page - 1) * limit,
+              take: limit,
+            }),
         include: {
           category: { select: { id: true, name: true, slug: true } },
           seller: { select: sellerPublicSelect },
@@ -101,13 +132,15 @@ router.get(
       }),
     ]);
 
-    const items = products.map((p) => {
+    const rawItems = products.map((p) => {
       const reviewCount = p.reviews.length;
       const avgRating =
         reviewCount > 0
           ? Number((p.reviews.reduce((sum, r) => sum + r.rating, 0) / reviewCount).toFixed(1))
           : 0;
       const { reviews: _reviews, ...rest } = p;
+      const unitsSold = autoResult?.unitsSoldMap.get(p.id);
+      const discountPercent = autoResult?.discountMap.get(p.id);
       return {
         ...rest,
         price: Number(p.price),
@@ -119,8 +152,17 @@ router.get(
         })),
         reviewCount,
         avgRating,
+        ...(unitsSold !== undefined ? { unitsSold } : {}),
+        ...(discountPercent !== undefined ? { discountPercent } : {}),
       };
     });
+
+    // Preserve auto-category ranking order and paginate accurately
+    const items = orderIndexMap
+      ? rawItems
+          .sort((a, b) => (orderIndexMap.get(a.id) ?? 9999) - (orderIndexMap.get(b.id) ?? 9999))
+          .slice((page - 1) * limit, page * limit)
+      : rawItems;
 
     res.json({
       products: items,
