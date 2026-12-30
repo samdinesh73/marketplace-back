@@ -1,6 +1,9 @@
 import { Router } from 'express';
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
+import { OAuth2Client } from 'google-auth-library';
 import { z } from 'zod';
+import { env } from '../config/env';
 import { prisma } from '../lib/prisma';
 import { asyncHandler } from '../utils/asyncHandler';
 import { clearAuthCookie, setAuthCookie, signAuthToken } from '../utils/jwt';
@@ -248,6 +251,85 @@ router.post(
         createdAt: user.createdAt,
         seller: user.seller,
       }),
+      token,
+    });
+  })
+);
+
+const googleLoginSchema = z.object({
+  credential: z.string().min(1, 'Google credential token is required'),
+});
+
+router.post(
+  '/google',
+  asyncHandler(async (req, res) => {
+    const { credential } = googleLoginSchema.parse(req.body);
+
+    if (!env.googleClientId) {
+      throw new HttpError(
+        500,
+        'Google Sign-In is not configured yet. Please add GOOGLE_CLIENT_ID to backend/.env'
+      );
+    }
+
+    const client = new OAuth2Client(env.googleClientId);
+    let payload;
+    try {
+      const ticket = await client.verifyIdToken({
+        idToken: credential,
+        audience: env.googleClientId,
+      });
+      payload = ticket.getPayload();
+    } catch {
+      throw new HttpError(401, 'Invalid or expired Google sign-in token');
+    }
+
+    if (!payload?.email) {
+      throw new HttpError(400, 'Google account did not provide a valid email address');
+    }
+    if (payload.email_verified === false) {
+      throw new HttpError(403, 'Please verify your Google email address before signing in');
+    }
+
+    const email = payload.email.trim().toLowerCase();
+    const displayName = (payload.name || email.split('@')[0] || 'Customer').trim().slice(0, 120);
+
+    let user = await prisma.user.findUnique({
+      where: { email },
+      select: { ...userSelect, isActive: true },
+    });
+
+    if (user && !user.isActive) {
+      throw new HttpError(403, 'This account has been deactivated');
+    }
+
+    if (!user) {
+      // Auto-provision a CUSTOMER account with a random unguessable password hash
+      const randomPassword = crypto.randomBytes(32).toString('hex');
+      const passwordHash = await bcrypt.hash(randomPassword, 10);
+      const created = await prisma.user.create({
+        data: {
+          name: displayName,
+          email,
+          passwordHash,
+          role: 'CUSTOMER',
+        },
+        select: { ...userSelect, isActive: true },
+      });
+      user = created;
+    }
+
+    const { isActive: _isActive, ...safeUser } = user;
+    const token = signAuthToken({
+      userId: safeUser.id,
+      email: safeUser.email,
+      role: safeUser.role,
+      sellerId: safeUser.seller?.id ?? null,
+    });
+    setAuthCookie(res, token);
+
+    res.json({
+      user: serializeUser(safeUser),
       token,
     });
   })

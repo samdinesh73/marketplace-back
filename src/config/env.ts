@@ -24,4 +24,5 @@ export const env = {
   razorpayKeyId: process.env.RAZORPAY_KEY_ID ?? '',
   razorpayKeySecret: process.env.RAZORPAY_KEY_SECRET ?? '',
   razorpayCurrency: process.env.RAZORPAY_CURRENCY ?? 'INR',
+  googleClientId: process.env.GOOGLE_CLIENT_ID ?? '',
 };
