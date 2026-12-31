@@ -46,6 +46,13 @@ export function errorHandler(
       res.status(404).json({ message: 'Requested record was not found.' });
       return;
     }
+    if (err.code === 'P2021') {
+      const table = typeof err.meta?.table === 'string' ? err.meta.table : 'required';
+      res.status(503).json({
+        message: `Database table "${table}" is missing. Run "npx prisma db push" in backend to sync the database.`,
+      });
+      return;
+    }
   }
 
   console.error('[API Error]', err);

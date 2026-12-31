@@ -17,6 +17,7 @@ import settingsRoutes from './routes/settings.routes';
 import adminRoutes from './routes/admin.routes';
 import sellersRoutes from './routes/sellers.routes';
 import sellerRoutes from './routes/seller.routes';
+import bannersRoutes from './routes/banners.routes';
 
 const app = express();
 
@@ -33,7 +34,16 @@ app.use(
   })
 );
 
-app.use(express.json({ limit: '2mb' }));
+app.use(
+  express.json({
+    limit: '2mb',
+    verify: (req, _res, buf) => {
+      if ((req.url ?? '').startsWith('/api/payments/razorpay/webhook')) {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
+      }
+    },
+  })
+);
 app.use(cookieParser());
 app.use('/uploads', express.static(path.resolve(process.cwd(), env.uploadDir)));
 
@@ -53,6 +63,7 @@ app.use('/api/settings', settingsRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/sellers', sellersRoutes);
 app.use('/api/seller', sellerRoutes);
+app.use('/api/banners', bannersRoutes);
 
 app.use((_req, res) => {
   res.status(404).json({ message: 'API route not found' });

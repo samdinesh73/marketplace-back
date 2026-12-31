@@ -25,6 +25,7 @@ import {
   getSettlementEligibleDate,
   SETTLEMENT_HOLD_DAYS,
 } from '../utils/settlements';
+import { refundRazorpayPayment } from '../services/razorpay.service';
 
 const router = Router();
 router.use(authenticate, requireAdmin);
@@ -1108,6 +1109,24 @@ router.patch(
       throw new HttpError(404, 'Order not found');
     }
 
+    const shouldRefundRazorpay =
+      existing.paymentMethod === 'RAZORPAY' &&
+      existing.paymentStatus === 'PAID' &&
+      Boolean(existing.razorpayPaymentId) &&
+      !existing.razorpayRefundId &&
+      ((existing.status !== 'CANCELLED' && status === 'CANCELLED') ||
+        paymentStatus === 'REFUNDED');
+
+    let refundInfo: { refundId: string; status: string } | null = null;
+    if (shouldRefundRazorpay && existing.razorpayPaymentId) {
+      refundInfo = await refundRazorpayPayment({
+        paymentId: existing.razorpayPaymentId,
+        amountPaise: Math.round(Number(existing.total) * 100),
+        orderNumber: existing.orderNumber,
+        reason: 'Admin cancelled or refunded order',
+      });
+    }
+
     const updated = await prisma.$transaction(async (tx) => {
       if (existing.status !== 'CANCELLED' && status === 'CANCELLED') {
         for (const item of existing.items) {
@@ -1157,7 +1176,16 @@ router.patch(
         where: { id },
         data: {
           status,
-          ...(paymentStatus ? { paymentStatus } : {}),
+          ...(refundInfo
+            ? {
+                paymentStatus: 'REFUNDED',
+                razorpayRefundId: refundInfo.refundId,
+                refundStatus: refundInfo.status,
+                refundedAt: refundInfo.status === 'PROCESSED' ? new Date() : null,
+              }
+            : paymentStatus
+              ? { paymentStatus }
+              : {}),
           items: {
             updateMany: {
               where: { orderId: id },
@@ -2018,6 +2046,91 @@ router.post(
         grossTotal: Number(settlement.grossTotal),
       },
     });
+  })
+);
+
+// ---------------- HERO BANNERS ----------------
+const bannerSchema = z.object({
+  title: z.string().trim().min(1, 'Title is required').max(180),
+  subtitle: z.string().trim().max(500).optional().nullable(),
+  badge: z.string().trim().max(80).optional().nullable(),
+  imageUrl: z.string().trim().min(1, 'Desktop banner image is required').max(500),
+  mobileImageUrl: z.string().trim().max(500).optional().nullable(),
+  ctaLabel: z.string().trim().max(60).optional().nullable(),
+  ctaHref: z.string().trim().max(255).optional().nullable(),
+  secondaryCtaLabel: z.string().trim().max(60).optional().nullable(),
+  secondaryCtaHref: z.string().trim().max(255).optional().nullable(),
+  showTextOverlay: z.boolean().default(true),
+  sortOrder: z.number().int().min(0).max(9999).default(0),
+  isActive: z.boolean().default(true),
+});
+
+router.get(
+  '/banners',
+  asyncHandler(async (_req, res) => {
+    const banners = await prisma.banner.findMany({
+      orderBy: [{ sortOrder: 'asc' }, { id: 'desc' }],
+    });
+    res.json({ banners });
+  })
+);
+
+router.post(
+  '/banners',
+  asyncHandler(async (req, res) => {
+    const data = bannerSchema.parse(req.body);
+    const banner = await prisma.banner.create({
+      data: {
+        title: data.title,
+        subtitle: data.subtitle ?? null,
+        badge: data.badge ?? null,
+        imageUrl: data.imageUrl,
+        mobileImageUrl: data.mobileImageUrl ?? null,
+        ctaLabel: data.ctaLabel ?? null,
+        ctaHref: data.ctaHref ?? null,
+        secondaryCtaLabel: data.secondaryCtaLabel ?? null,
+        secondaryCtaHref: data.secondaryCtaHref ?? null,
+        showTextOverlay: data.showTextOverlay,
+        sortOrder: data.sortOrder,
+        isActive: data.isActive,
+      },
+    });
+    res.status(201).json({ banner });
+  })
+);
+
+router.put(
+  '/banners/:id',
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    const data = bannerSchema.parse(req.body);
+    const banner = await prisma.banner.update({
+      where: { id },
+      data: {
+        title: data.title,
+        subtitle: data.subtitle ?? null,
+        badge: data.badge ?? null,
+        imageUrl: data.imageUrl,
+        mobileImageUrl: data.mobileImageUrl ?? null,
+        ctaLabel: data.ctaLabel ?? null,
+        ctaHref: data.ctaHref ?? null,
+        secondaryCtaLabel: data.secondaryCtaLabel ?? null,
+        secondaryCtaHref: data.secondaryCtaHref ?? null,
+        showTextOverlay: data.showTextOverlay,
+        sortOrder: data.sortOrder,
+        isActive: data.isActive,
+      },
+    });
+    res.json({ banner });
+  })
+);
+
+router.delete(
+  '/banners/:id',
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    await prisma.banner.delete({ where: { id } });
+    res.json({ deleted: true });
   })
 );
 

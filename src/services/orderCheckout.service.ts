@@ -24,6 +24,7 @@ export interface ShippingOrderInput {
   notes?: string | null;
   razorpayOrderId?: string | null;
   razorpayPaymentId?: string | null;
+  expectedAmountPaise?: number;
 }
 
 export interface ComputedCheckoutSummary {
@@ -216,6 +217,16 @@ export async function finalizeOrderTransaction(
 ) {
   return prisma.$transaction(async (tx) => {
     const summary = await computeCheckoutSummary(tx, userId, input.couponCode);
+
+    if (
+      input.expectedAmountPaise !== undefined &&
+      Math.round(summary.total * 100) !== input.expectedAmountPaise
+    ) {
+      throw new HttpError(
+        400,
+        `Order total changed since payment was initiated (expected ${(input.expectedAmountPaise / 100).toFixed(2)}, current ${summary.total.toFixed(2)})`
+      );
+    }
 
     for (const line of summary.lineItems) {
       if (line.variantId) {

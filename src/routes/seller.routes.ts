@@ -1,14 +1,22 @@
 import { Router } from 'express';
+import multer from 'multer';
 import { OrderStatus, Prisma } from '@prisma/client';
 import { z } from 'zod';
+import { env } from '../config/env';
 import { prisma } from '../lib/prisma';
 import { authenticate, requireSeller } from '../middleware/auth';
 import { asyncHandler } from '../utils/asyncHandler';
 import { HttpError } from '../middleware/errorHandler';
 import { toSlug } from '../utils/slug';
+import { parseCsvRecords, SAMPLE_PRODUCTS_CSV, serializeProductsToCsv } from '../utils/csv';
 import { imageUpload } from '../utils/upload';
 import { syncParentOrderStatus } from '../utils/orderStatus';
-import { assertNotAutoCategory, AUTO_CATEGORY_SLUGS } from '../utils/autoCategories';
+import {
+  assertNotAutoCategory,
+  AUTO_CATEGORY_SLUGS,
+  getAutoCategoryMessage,
+  isAutoCategorySlug,
+} from '../utils/autoCategories';
 import {
   getSettlementCutoffDate,
   getSettlementEligibleDate,
@@ -300,6 +308,319 @@ router.get(
         total,
         totalPages: Math.max(1, Math.ceil(total / limit)),
       },
+    });
+  })
+);
+
+const csvUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: env.maxFileSizeMb * 1024 * 1024 },
+});
+
+function parseBoolCell(raw?: string, fallback = false): boolean {
+  if (!raw) return fallback;
+  const v = raw.trim().toLowerCase();
+  if (['true', '1', 'yes', 'y'].includes(v)) return true;
+  if (['false', '0', 'no', 'n'].includes(v)) return false;
+  return fallback;
+}
+
+router.get('/products/sample-csv', (_req, res) => {
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="sample-products-import.csv"');
+  res.send(SAMPLE_PRODUCTS_CSV);
+});
+
+router.get(
+  '/products/export-csv',
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const categoryId = req.query.categoryId ? Number(req.query.categoryId) : undefined;
+
+    const where: Prisma.ProductWhereInput = { sellerId };
+    if (search) {
+      where.OR = [
+        { name: { contains: search } },
+        { sku: { contains: search } },
+        { brand: { contains: search } },
+      ];
+    }
+    if (categoryId && !Number.isNaN(categoryId)) {
+      where.categoryId = categoryId;
+    }
+
+    const products = await prisma.product.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      include: {
+        category: { select: { name: true } },
+        variants: { orderBy: { id: 'asc' } },
+      },
+    });
+
+    const csv = serializeProductsToCsv(
+      products.map((p) => ({
+        name: p.name,
+        sku: p.sku,
+        categoryName: p.category?.name ?? 'General',
+        price: Number(p.price),
+        compareAtPrice: p.compareAtPrice ? Number(p.compareAtPrice) : null,
+        stock: p.stock,
+        brand: p.brand,
+        imageUrl: p.imageUrl,
+        gallery: Array.isArray(p.gallery)
+          ? p.gallery.filter((u): u is string => typeof u === 'string')
+          : [],
+        description: p.description,
+        isFeatured: p.isFeatured,
+        isActive: p.isActive,
+        variants: p.variants.map((v) => ({
+          name: v.name,
+          attributes:
+            v.attributes && typeof v.attributes === 'object' && !Array.isArray(v.attributes)
+              ? (v.attributes as Record<string, string>)
+              : null,
+          sku: v.sku,
+          price: Number(v.price),
+          stock: v.stock,
+        })),
+      }))
+    );
+
+    const dateTag = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="my-products-export-${dateTag}.csv"`
+    );
+    res.send(csv);
+  })
+);
+
+router.post(
+  '/products/import-csv',
+  csvUpload.single('file'),
+  asyncHandler(async (req, res) => {
+    const sellerId = getSellerId(req);
+    const csvText = req.file
+      ? req.file.buffer.toString('utf8')
+      : typeof req.body?.csv === 'string'
+      ? req.body.csv
+      : '';
+
+    if (!csvText.trim()) {
+      throw new HttpError(400, 'Please provide a valid non-empty CSV file');
+    }
+
+    const rows = parseCsvRecords(csvText);
+    if (rows.length === 0) {
+      throw new HttpError(400, 'CSV must contain a header row and at least one product row');
+    }
+
+    let createdCount = 0;
+    let updatedCount = 0;
+    const errors: string[] = [];
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const rowNum = i + 2;
+
+      try {
+        const name = (row.name || '').trim();
+        const sku = (row.sku || '').trim().toUpperCase();
+        const categoryInput = (row.category || '').trim();
+        const price = Number(row.price);
+
+        if (!name || !sku || !categoryInput || Number.isNaN(price) || price <= 0) {
+          errors.push(`Row ${rowNum}: Missing valid name, sku, category, or positive price.`);
+          continue;
+        }
+
+        const catSlug = toSlug(categoryInput) || 'general';
+        if (isAutoCategorySlug(catSlug)) {
+          errors.push(`Row ${rowNum}: ${getAutoCategoryMessage(catSlug)}`);
+          continue;
+        }
+
+        const compareAtRaw = (row.compareAtPrice || '').trim();
+        const compareAtPrice =
+          compareAtRaw && !Number.isNaN(Number(compareAtRaw)) && Number(compareAtRaw) > 0
+            ? Number(compareAtRaw)
+            : null;
+
+        const stockRaw = Number(row.stock ?? 0);
+        const stock = Number.isNaN(stockRaw) || stockRaw < 0 ? 0 : Math.floor(stockRaw);
+
+        const imageUrl = (row.imageUrl || '').trim() || '/images/products/headphones.svg';
+        const galleryRaw = (row.gallery || '').trim();
+        const gallery = galleryRaw
+          ? Array.from(
+              new Set(
+                galleryRaw
+                  .split(/[|;]/)
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+              )
+            )
+          : [imageUrl];
+
+        const description =
+          (row.description || '').trim() || `${name} — sold by ${req.user?.sellerStoreName ?? 'our store'}.`;
+        const brand = (row.brand || '').trim() || req.user?.sellerStoreName || null;
+        const isActive = parseBoolCell(row.isActive, true);
+
+        let category = await prisma.category.findFirst({
+          where: {
+            OR: [{ slug: catSlug }, { name: categoryInput }],
+          },
+        });
+        if (!category) {
+          category = await prisma.category.create({
+            data: {
+              name: categoryInput,
+              slug: catSlug,
+              isActive: true,
+            },
+          });
+        }
+
+        const existingBySku = await prisma.product.findUnique({ where: { sku } });
+        if (existingBySku && existingBySku.sellerId !== sellerId) {
+          errors.push(`Row ${rowNum} (${sku}): SKU is already used by another store.`);
+          continue;
+        }
+
+        let slug = toSlug(name) || sku.toLowerCase();
+        if (!existingBySku) {
+          const slugCollision = await prisma.product.findUnique({ where: { slug } });
+          if (slugCollision) {
+            slug = `${slug}-${toSlug(sku)}`;
+          }
+        }
+
+        const rawVariants = (row.variants || '').trim();
+        const parsedVariants = rawVariants
+          ? rawVariants
+              .split('|')
+              .map((entry, idx) => {
+                const parts = entry.split(':').map((p) => p.trim());
+                if (parts.length < 2) return null;
+                const attrKey = parts[0] || 'Option';
+                const val = parts[1];
+                if (!val) return null;
+                const vSku = (parts[2] || `${sku}-V${idx + 1}`).toUpperCase();
+                const vPrice =
+                  parts[3] && !Number.isNaN(Number(parts[3])) && Number(parts[3]) > 0
+                    ? Number(parts[3])
+                    : price;
+                const vStock =
+                  parts[4] && !Number.isNaN(Number(parts[4])) && Number(parts[4]) >= 0
+                    ? Math.floor(Number(parts[4]))
+                    : stock;
+                return {
+                  name: val,
+                  attributes: { [attrKey]: val },
+                  sku: vSku,
+                  price: vPrice,
+                  stock: vStock,
+                };
+              })
+              .filter((v): v is NonNullable<typeof v> => Boolean(v))
+          : [];
+
+        if (existingBySku) {
+          await prisma.product.update({
+            where: { id: existingBySku.id },
+            data: {
+              name,
+              description,
+              price,
+              compareAtPrice,
+              stock,
+              imageUrl,
+              gallery,
+              brand,
+              isActive,
+              categoryId: category.id,
+            },
+          });
+
+          for (const v of parsedVariants) {
+            const existingVar = await prisma.productVariant.findUnique({
+              where: { sku: v.sku },
+            });
+            if (existingVar && existingVar.productId !== existingBySku.id) {
+              continue;
+            }
+            await prisma.productVariant.upsert({
+              where: { sku: v.sku },
+              update: {
+                name: v.name,
+                attributes: v.attributes,
+                price: v.price,
+                stock: v.stock,
+              },
+              create: {
+                productId: existingBySku.id,
+                name: v.name,
+                attributes: v.attributes,
+                sku: v.sku,
+                price: v.price,
+                stock: v.stock,
+              },
+            });
+          }
+          updatedCount++;
+        } else {
+          await prisma.product.create({
+            data: {
+              name,
+              slug,
+              sku,
+              description,
+              price,
+              compareAtPrice,
+              stock,
+              imageUrl,
+              gallery,
+              brand,
+              isFeatured: false,
+              isActive,
+              categoryId: category.id,
+              sellerId,
+              ...(parsedVariants.length > 0
+                ? {
+                    variants: {
+                      create: parsedVariants.map((v) => ({
+                        name: v.name,
+                        attributes: v.attributes,
+                        sku: v.sku,
+                        price: v.price,
+                        stock: v.stock,
+                      })),
+                    },
+                  }
+                : {}),
+            },
+          });
+          createdCount++;
+        }
+      } catch (err) {
+        errors.push(
+          `Row ${rowNum} (${row.sku || row.name || 'unknown'}): ${
+            err instanceof Error ? err.message : 'Import failed'
+          }`
+        );
+      }
+    }
+
+    res.json({
+      importedCount: createdCount + updatedCount,
+      createdCount,
+      updatedCount,
+      skippedCount: errors.length,
+      errors,
     });
   })
 );

@@ -59,6 +59,7 @@ model User {
   cartItems    CartItem[]
   wishlist     WishlistItem[]
   reviews      Review[]
+  razorpayAttempts RazorpayAttempt[]
 
   @@map("users")
 }
@@ -252,8 +253,11 @@ model Order {
   status            OrderStatus   @default(PENDING)
   paymentStatus     PaymentStatus @default(UNPAID)
   paymentMethod     String        @default("COD") @db.VarChar(50)
-  razorpayOrderId   String?       @db.VarChar(100)
-  razorpayPaymentId String?       @db.VarChar(100)
+  razorpayOrderId   String?       @unique @db.VarChar(100)
+  razorpayPaymentId String?       @unique @db.VarChar(100)
+  razorpayRefundId  String?       @unique @db.VarChar(100)
+  refundStatus      String?       @db.VarChar(30)
+  refundedAt        DateTime?
   subtotal          Decimal       @db.Decimal(10, 2)
   discountAmount    Decimal       @default(0) @db.Decimal(10, 2)
   shippingFee       Decimal       @default(0) @db.Decimal(10, 2)
@@ -348,4 +352,54 @@ model StoreSetting {
   updatedAt                DateTime @updatedAt
 
   @@map("store_settings")
+}
+
+model Banner {
+  id                Int      @id @default(autoincrement())
+  title             String   @db.VarChar(180)
+  subtitle          String?  @db.Text
+  badge             String?  @db.VarChar(80)
+  imageUrl          String   @db.VarChar(500)
+  mobileImageUrl    String?  @db.VarChar(500)
+  ctaLabel          String?  @db.VarChar(60)
+  ctaHref           String?  @db.VarChar(255)
+  secondaryCtaLabel String?  @db.VarChar(60)
+  secondaryCtaHref  String?  @db.VarChar(255)
+  showTextOverlay   Boolean  @default(true)
+  sortOrder         Int      @default(0)
+  isActive          Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([isActive, sortOrder])
+  @@map("banners")
+}
+
+model RazorpayAttempt {
+  id                Int      @id @default(autoincrement())
+  razorpayOrderId   String   @unique @db.VarChar(100)
+  razorpayPaymentId String?  @unique @db.VarChar(100)
+  userId            Int
+  amountPaise       Int
+  currency          String   @default("INR") @db.VarChar(10)
+  couponCode        String?  @db.VarChar(50)
+  shippingName      String?  @db.VarChar(120)
+  shippingPhone     String?  @db.VarChar(30)
+  shippingAddress   String?  @db.Text
+  shippingCity      String?  @db.VarChar(100)
+  shippingState     String?  @db.VarChar(100)
+  shippingPostal    String?  @db.VarChar(20)
+  shippingCountry   String?  @db.VarChar(100)
+  notes             String?  @db.Text
+  status            String   @default("CREATED") @db.VarChar(30)
+  lastError         String?  @db.Text
+  orderId           Int?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([status])
+  @@map("razorpay_attempts")
 }

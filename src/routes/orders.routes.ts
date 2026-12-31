@@ -5,6 +5,7 @@ import { authenticate } from '../middleware/auth';
 import { asyncHandler } from '../utils/asyncHandler';
 import { HttpError } from '../middleware/errorHandler';
 import { finalizeOrderTransaction } from '../services/orderCheckout.service';
+import { refundRazorpayPayment } from '../services/razorpay.service';
 
 const router = Router();
 
@@ -218,6 +219,21 @@ router.patch(
       throw new HttpError(400, 'Only pending orders can be cancelled');
     }
 
+    let refundInfo: { refundId: string; status: string } | null = null;
+    if (
+      order.paymentMethod === 'RAZORPAY' &&
+      order.paymentStatus === 'PAID' &&
+      order.razorpayPaymentId &&
+      !order.razorpayRefundId
+    ) {
+      refundInfo = await refundRazorpayPayment({
+        paymentId: order.razorpayPaymentId,
+        amountPaise: Math.round(Number(order.total) * 100),
+        orderNumber: order.orderNumber,
+        reason: 'Customer cancelled pending order',
+      });
+    }
+
     const updated = await prisma.$transaction(async (tx) => {
       for (const item of order.items) {
         if (item.variantId) {
@@ -237,7 +253,18 @@ router.patch(
         where: { id: order.id },
         data: {
           status: 'CANCELLED',
-          paymentStatus: order.paymentStatus === 'PAID' ? 'REFUNDED' : order.paymentStatus,
+          paymentStatus: refundInfo
+            ? 'REFUNDED'
+            : order.paymentStatus === 'PAID'
+              ? 'REFUNDED'
+              : order.paymentStatus,
+          ...(refundInfo
+            ? {
+                razorpayRefundId: refundInfo.refundId,
+                refundStatus: refundInfo.status,
+                refundedAt: refundInfo.status === 'PROCESSED' ? new Date() : null,
+              }
+            : {}),
           items: {
             updateMany: {
               where: { orderId: order.id },
