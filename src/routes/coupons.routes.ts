@@ -7,6 +7,42 @@ import { optionalAuthenticate } from '../middleware/auth';
 
 const router = Router();
 
+router.get(
+  '/public',
+  asyncHandler(async (_req, res) => {
+    const now = new Date();
+    const coupons = await prisma.coupon.findMany({
+      where: {
+        isActive: true,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      },
+      include: {
+        seller: { select: { id: true, storeName: true, storeSlug: true, status: true } },
+      },
+      orderBy: [{ sellerId: 'asc' }, { discountValue: 'desc' }],
+      take: 12,
+    });
+
+    const active = coupons
+      .filter((c) => c.maxUses === null || c.usedCount < c.maxUses)
+      .filter((c) => !c.seller || c.seller.status === 'APPROVED')
+      .slice(0, 4)
+      .map((c) => ({
+        id: c.id,
+        code: c.code,
+        description: c.description,
+        discountType: c.discountType,
+        discountValue: Number(c.discountValue),
+        minOrderAmount: Number(c.minOrderAmount),
+        expiresAt: c.expiresAt,
+        sellerStoreName: c.seller?.storeName ?? null,
+        sellerStoreSlug: c.seller?.storeSlug ?? null,
+      }));
+
+    res.json({ coupons: active });
+  })
+);
+
 const validateSchema = z.object({
   code: z.string().trim().min(1).toUpperCase(),
   subtotal: z.number().nonnegative(),

@@ -26,6 +26,11 @@ import {
   SETTLEMENT_HOLD_DAYS,
 } from '../utils/settlements';
 import { refundRazorpayPayment } from '../services/razorpay.service';
+import {
+  sendOrderStatusEmail,
+  sendSellerStatusEmail,
+  sendSettlementPayoutEmail,
+} from '../services/email.service';
 
 const router = Router();
 router.use(authenticate, requireAdmin);
@@ -1092,13 +1097,34 @@ router.get(
 const updateOrderStatusSchema = z.object({
   status: z.nativeEnum(OrderStatus),
   paymentStatus: z.nativeEnum(PaymentStatus).optional(),
+  courierName: z.string().trim().max(100).optional().nullable(),
+  trackingNumber: z.string().trim().max(100).optional().nullable(),
+  trackingUrl: z
+    .string()
+    .trim()
+    .max(500)
+    .refine(
+      (v) => !v || v.startsWith('https://') || v.startsWith('http://'),
+      'Tracking URL must start with http:// or https://'
+    )
+    .optional()
+    .nullable(),
+  estimatedDelivery: z.string().trim().optional().nullable(),
 });
 
 router.patch(
   '/orders/:id/status',
   asyncHandler(async (req, res) => {
     const id = Number(req.params.id);
-    const { status, paymentStatus } = updateOrderStatusSchema.parse(req.body);
+    const { status, paymentStatus, courierName, trackingNumber, trackingUrl, estimatedDelivery } =
+      updateOrderStatusSchema.parse(req.body);
+    const parsedEta =
+      estimatedDelivery && estimatedDelivery.trim().length > 0
+        ? new Date(estimatedDelivery)
+        : undefined;
+    if (parsedEta && Number.isNaN(parsedEta.getTime())) {
+      throw new HttpError(400, 'Invalid estimated delivery date');
+    }
 
     const existing = await prisma.order.findUnique({
       where: { id },
@@ -1189,7 +1215,17 @@ router.patch(
           items: {
             updateMany: {
               where: { orderId: id },
-              data: { sellerStatus: status },
+              data: {
+                sellerStatus: status,
+                ...(courierName !== undefined ? { courierName: courierName || null } : {}),
+                ...(trackingNumber !== undefined ? { trackingNumber: trackingNumber || null } : {}),
+                ...(trackingUrl !== undefined ? { trackingUrl: trackingUrl || null } : {}),
+                ...(estimatedDelivery !== undefined
+                  ? { estimatedDelivery: parsedEta ?? null }
+                  : {}),
+                ...(status === 'SHIPPED' ? { shippedAt: new Date() } : {}),
+                ...(status === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
+              },
             },
           },
         },
@@ -1203,6 +1239,10 @@ router.patch(
         },
       });
     });
+
+    if (existing.status !== status) {
+      void sendOrderStatusEmail({ orderId: id, status });
+    }
 
     res.json({
       order: {
@@ -1592,6 +1632,8 @@ const patchSellerSchema = z.object({
   commissionRate: z.number().min(0).max(80).optional(),
   status: z.nativeEnum(SellerStatus).optional(),
   isVerified: z.boolean().optional(),
+  kycStatus: z.enum(['PENDING', 'SUBMITTED', 'VERIFIED', 'REJECTED']).optional(),
+  kycNotes: z.string().trim().max(1000).optional().nullable(),
 });
 
 router.get(
@@ -1643,6 +1685,16 @@ router.get(
         commissionRate: Number(s.commissionRate),
         status: s.status,
         isVerified: s.isVerified,
+        accountHolderName: s.accountHolderName,
+        bankName: s.bankName,
+        bankAccountNumber: s.bankAccountNumber,
+        bankIfscCode: s.bankIfscCode,
+        upiId: s.upiId,
+        gstNumber: s.gstNumber,
+        panNumber: s.panNumber,
+        kycDocumentUrl: s.kycDocumentUrl,
+        kycStatus: s.kycStatus,
+        kycNotes: s.kycNotes,
         createdAt: s.createdAt,
         user: s.user,
         productCount: s._count.products,
@@ -1724,11 +1776,25 @@ router.patch(
   asyncHandler(async (req, res) => {
     const id = Number(req.params.id);
     const data = patchSellerSchema.parse(req.body);
+    const previous = await prisma.seller.findUnique({
+      where: { id },
+      select: { status: true },
+    });
     const seller = await prisma.seller.update({
       where: { id },
       data,
       include: { user: { select: { id: true, name: true, email: true, isActive: true } } },
     });
+
+    if (data.status && previous && previous.status !== data.status) {
+      void sendSellerStatusEmail({
+        to: seller.supportEmail || seller.user.email,
+        name: seller.user.name,
+        storeName: seller.storeName,
+        status: seller.status,
+      });
+    }
+
     res.json({
       seller: {
         ...seller,
@@ -1790,6 +1856,14 @@ router.get(
               storeSlug: true,
               isVerified: true,
               commissionRate: true,
+              accountHolderName: true,
+              bankName: true,
+              bankAccountNumber: true,
+              bankIfscCode: true,
+              upiId: true,
+              gstNumber: true,
+              panNumber: true,
+              kycStatus: true,
               user: { select: { name: true, email: true, phone: true } },
             },
           },
@@ -1831,6 +1905,14 @@ router.get(
         ownerName: string;
         ownerEmail: string;
         ownerPhone?: string | null;
+        accountHolderName?: string | null;
+        bankName?: string | null;
+        bankAccountNumber?: string | null;
+        bankIfscCode?: string | null;
+        upiId?: string | null;
+        gstNumber?: string | null;
+        panNumber?: string | null;
+        kycStatus?: string;
       };
       amount: number;
       commissionTotal: number;
@@ -1892,6 +1974,14 @@ router.get(
             ownerName: item.seller.user.name,
             ownerEmail: item.seller.user.email,
             ownerPhone: item.seller.user.phone,
+            accountHolderName: item.seller.accountHolderName,
+            bankName: item.seller.bankName,
+            bankAccountNumber: item.seller.bankAccountNumber,
+            bankIfscCode: item.seller.bankIfscCode,
+            upiId: item.seller.upiId,
+            gstNumber: item.seller.gstNumber,
+            panNumber: item.seller.panNumber,
+            kycStatus: item.seller.kycStatus,
           },
           amount: 0,
           commissionTotal: 0,
@@ -1978,6 +2068,21 @@ router.post(
   '/settlements/settle',
   asyncHandler(async (req, res) => {
     const data = settleSellerSchema.parse(req.body);
+    const seller = await prisma.seller.findUnique({
+      where: { id: data.sellerId },
+      select: { id: true, storeName: true, kycStatus: true },
+    });
+
+    if (!seller) {
+      throw new HttpError(404, 'Seller not found');
+    }
+    if (seller.kycStatus !== 'VERIFIED') {
+      throw new HttpError(
+        400,
+        `Cannot settle payout for ${seller.storeName}: KYC status is ${seller.kycStatus}. Please verify seller KYC in Sellers before settling.`
+      );
+    }
+
     const cutoff = getSettlementCutoffDate();
 
     const settlement = await prisma.$transaction(async (tx) => {
@@ -2036,6 +2141,16 @@ router.post(
       });
 
       return created;
+    });
+
+    void sendSettlementPayoutEmail({
+      sellerId: settlement.sellerId,
+      settlementRef: settlement.settlementRef,
+      amount: Number(settlement.amount),
+      grossTotal: Number(settlement.grossTotal),
+      commissionTotal: Number(settlement.commissionTotal),
+      itemCount: settlement.itemCount,
+      paymentRef: settlement.paymentRef,
     });
 
     res.status(201).json({

@@ -26,4 +26,10 @@ export const env = {
   razorpayWebhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET ?? '',
   razorpayCurrency: process.env.RAZORPAY_CURRENCY ?? 'INR',
   googleClientId: process.env.GOOGLE_CLIENT_ID ?? '',
+  smtpHost: process.env.SMTP_HOST ?? '',
+  smtpPort: Number(process.env.SMTP_PORT ?? 587),
+  smtpSecure: process.env.SMTP_SECURE === 'true' || Number(process.env.SMTP_PORT ?? 587) === 465,
+  smtpUser: process.env.SMTP_USER ?? '',
+  smtpPass: process.env.SMTP_PASS ?? '',
+  mailFrom: process.env.MAIL_FROM ?? 'Fiveters Marketplace <no-reply@velocemarket.local>',
 };

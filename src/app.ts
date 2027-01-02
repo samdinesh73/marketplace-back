@@ -5,6 +5,7 @@ import cookieParser from 'cookie-parser';
 import path from 'path';
 import { env } from './config/env';
 import { errorHandler } from './middleware/errorHandler';
+import { apiLimiter, paymentsLimiter } from './middleware/rateLimit';
 import authRoutes from './routes/auth.routes';
 import categoriesRoutes from './routes/categories.routes';
 import productsRoutes from './routes/products.routes';
@@ -20,6 +21,9 @@ import sellerRoutes from './routes/seller.routes';
 import bannersRoutes from './routes/banners.routes';
 
 const app = express();
+
+// Trust first reverse proxy hop (Nginx, Render, Railway, etc.) so IP-based rate limiting works accurately
+app.set('trust proxy', 1);
 
 app.use(
   helmet({
@@ -51,6 +55,8 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'store-backend', timestamp: new Date().toISOString() });
 });
 
+app.use('/api', apiLimiter);
+
 app.use('/api/auth', authRoutes);
 app.use('/api/categories', categoriesRoutes);
 app.use('/api/products', productsRoutes);
@@ -58,7 +64,7 @@ app.use('/api/cart', cartRoutes);
 app.use('/api/wishlist', wishlistRoutes);
 app.use('/api/coupons', couponsRoutes);
 app.use('/api/orders', ordersRoutes);
-app.use('/api/payments', paymentsRoutes);
+app.use('/api/payments', paymentsLimiter, paymentsRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/sellers', sellersRoutes);

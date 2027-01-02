@@ -31,3 +31,24 @@ export const imageUpload = multer({
     }
   },
 });
+
+const ALLOWED_KYC_EXTENSIONS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp']);
+const ALLOWED_KYC_MIMETYPES = new Set([
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+]);
+
+export const documentUpload = multer({
+  storage,
+  limits: { fileSize: env.maxFileSizeMb * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (ALLOWED_KYC_EXTENSIONS.has(ext) && ALLOWED_KYC_MIMETYPES.has(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new HttpError(400, 'Only PDF, JPG, PNG, or WebP KYC documents are allowed'));
+    }
+  },
+});

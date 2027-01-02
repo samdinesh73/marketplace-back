@@ -16,6 +16,7 @@ import {
   verifyCheckoutSignature,
   verifyWebhookSignature,
 } from '../services/razorpay.service';
+import { sendOrderConfirmationEmail } from '../services/email.service';
 
 const router = Router();
 
@@ -169,6 +170,8 @@ router.post(
             lastError: null,
           },
         });
+
+        void sendOrderConfirmationEmail(order.id);
 
         res.json({ ok: true, orderNumber: order.orderNumber, recoveredByWebhook: true });
         return;
@@ -439,6 +442,8 @@ router.post(
           },
         });
       }
+
+      void sendOrderConfirmationEmail(order.id);
 
       res.status(201).json({ order });
     } catch (err) {

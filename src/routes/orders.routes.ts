@@ -2,10 +2,12 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma';
 import { authenticate } from '../middleware/auth';
+import { trackOrderLimiter } from '../middleware/rateLimit';
 import { asyncHandler } from '../utils/asyncHandler';
 import { HttpError } from '../middleware/errorHandler';
 import { finalizeOrderTransaction } from '../services/orderCheckout.service';
 import { refundRazorpayPayment } from '../services/razorpay.service';
+import { sendOrderConfirmationEmail, sendOrderStatusEmail } from '../services/email.service';
 
 const router = Router();
 
@@ -22,6 +24,7 @@ function last10Digits(raw?: string | null): string {
 
 router.post(
   '/track',
+  trackOrderLimiter,
   asyncHandler(async (req, res) => {
     const { orderNumber, contact } = trackOrderSchema.parse(req.body);
     const order = await prisma.order.findUnique({
@@ -82,6 +85,12 @@ router.post(
           quantity: item.quantity,
           lineTotal: Number(item.lineTotal),
           sellerStatus: item.sellerStatus,
+          courierName: item.courierName,
+          trackingNumber: item.trackingNumber,
+          trackingUrl: item.trackingUrl,
+          estimatedDelivery: item.estimatedDelivery,
+          shippedAt: item.shippedAt,
+          deliveredAt: item.deliveredAt,
           seller: item.seller ?? null,
         })),
       },
@@ -121,6 +130,8 @@ router.post(
       couponCode: data.couponCode ?? null,
       notes: data.notes ?? null,
     });
+
+    void sendOrderConfirmationEmail(createdOrder.id);
 
     res.status(201).json({ order: createdOrder });
   })
@@ -275,6 +286,8 @@ router.patch(
         include: { items: true },
       });
     });
+
+    void sendOrderStatusEmail({ orderId: updated.id, status: 'CANCELLED' });
 
     res.json({ order: updated });
   })

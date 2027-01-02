@@ -9,8 +9,9 @@ import { asyncHandler } from '../utils/asyncHandler';
 import { HttpError } from '../middleware/errorHandler';
 import { toSlug } from '../utils/slug';
 import { parseCsvRecords, SAMPLE_PRODUCTS_CSV, serializeProductsToCsv } from '../utils/csv';
-import { imageUpload } from '../utils/upload';
+import { imageUpload, documentUpload } from '../utils/upload';
 import { syncParentOrderStatus } from '../utils/orderStatus';
+import { sendOrderStatusEmail } from '../services/email.service';
 import {
   assertNotAutoCategory,
   AUTO_CATEGORY_SLUGS,
@@ -48,6 +49,13 @@ router.post('/upload-multiple', imageUpload.array('images', 10), (req, res) => {
     throw new HttpError(400, 'No image files provided');
   }
   res.status(201).json({ urls: files.map((f) => `/uploads/${f.filename}`) });
+});
+
+router.post('/upload-document', documentUpload.single('document'), (req, res) => {
+  if (!req.file) {
+    throw new HttpError(400, 'No document file provided');
+  }
+  res.status(201).json({ url: `/uploads/${req.file.filename}`, filename: req.file.filename });
 });
 
 // ---------------- SELLER DASHBOARD ----------------
@@ -911,18 +919,50 @@ router.get(
         commissionRate: Number(item.commissionRate),
         commissionAmount: Number(item.commissionAmount),
         sellerEarning: Number(item.sellerEarning),
+        courierName: item.courierName,
+        trackingNumber: item.trackingNumber,
+        trackingUrl: item.trackingUrl,
+        estimatedDelivery: item.estimatedDelivery,
+        shippedAt: item.shippedAt,
+        deliveredAt: item.deliveredAt,
         order: item.order,
       })),
     });
   })
 );
 
+const sellerOrderStatusSchema = z.object({
+  status: z.nativeEnum(OrderStatus),
+  courierName: z.string().trim().max(100).optional().nullable(),
+  trackingNumber: z.string().trim().max(100).optional().nullable(),
+  trackingUrl: z
+    .string()
+    .trim()
+    .max(500)
+    .refine(
+      (v) => !v || v.startsWith('https://') || v.startsWith('http://'),
+      'Tracking URL must start with http:// or https://'
+    )
+    .optional()
+    .nullable(),
+  estimatedDelivery: z.string().trim().optional().nullable(),
+});
+
 router.patch(
   '/orders/:itemId/status',
   asyncHandler(async (req, res) => {
     const sellerId = getSellerId(req);
     const itemId = Number(req.params.itemId);
-    const { status } = z.object({ status: z.nativeEnum(OrderStatus) }).parse(req.body);
+    const { status, courierName, trackingNumber, trackingUrl, estimatedDelivery } =
+      sellerOrderStatusSchema.parse(req.body);
+
+    const parsedEta =
+      estimatedDelivery && estimatedDelivery.trim().length > 0
+        ? new Date(estimatedDelivery)
+        : undefined;
+    if (parsedEta && Number.isNaN(parsedEta.getTime())) {
+      throw new HttpError(400, 'Invalid estimated delivery date');
+    }
 
     const existing = await prisma.orderItem.findFirst({
       where: { id: itemId, sellerId },
@@ -969,12 +1009,26 @@ router.patch(
 
       const updatedItem = await tx.orderItem.update({
         where: { id: itemId },
-        data: { sellerStatus: status },
+        data: {
+          sellerStatus: status,
+          ...(courierName !== undefined ? { courierName: courierName || null } : {}),
+          ...(trackingNumber !== undefined ? { trackingNumber: trackingNumber || null } : {}),
+          ...(trackingUrl !== undefined ? { trackingUrl: trackingUrl || null } : {}),
+          ...(estimatedDelivery !== undefined
+            ? { estimatedDelivery: parsedEta ?? null }
+            : {}),
+          ...(status === 'SHIPPED' && !existing.shippedAt ? { shippedAt: new Date() } : {}),
+          ...(status === 'DELIVERED' && !existing.deliveredAt ? { deliveredAt: new Date() } : {}),
+        },
       });
 
       const orderStatus = await syncParentOrderStatus(tx, existing.orderId);
       return { updatedItem, orderStatus };
     });
+
+    if (result.orderStatus && result.orderStatus !== existing.sellerStatus) {
+      void sendOrderStatusEmail({ orderId: existing.orderId, status: result.orderStatus });
+    }
 
     res.json({
       item: {
@@ -1108,6 +1162,14 @@ const sellerProfileSchema = z.object({
   state: z.string().trim().max(100).optional().nullable(),
   postalCode: z.string().trim().max(20).optional().nullable(),
   country: z.string().trim().max(100).optional().nullable(),
+  accountHolderName: z.string().trim().max(120).optional().nullable(),
+  bankName: z.string().trim().max(120).optional().nullable(),
+  bankAccountNumber: z.string().trim().max(40).optional().nullable(),
+  bankIfscCode: z.string().trim().max(20).toUpperCase().optional().nullable(),
+  upiId: z.string().trim().max(100).optional().nullable(),
+  gstNumber: z.string().trim().max(25).toUpperCase().optional().nullable(),
+  panNumber: z.string().trim().max(20).toUpperCase().optional().nullable(),
+  kycDocumentUrl: z.string().trim().max(500).optional().nullable(),
 });
 
 router.get(
@@ -1129,9 +1191,29 @@ router.put(
   asyncHandler(async (req, res) => {
     const sellerId = getSellerId(req);
     const data = sellerProfileSchema.parse(req.body);
+    const current = await prisma.seller.findUniqueOrThrow({
+      where: { id: sellerId },
+      select: { kycStatus: true },
+    });
+
+    const hasPayoutOrKyc = Boolean(
+      (data.bankAccountNumber && data.bankIfscCode) ||
+        data.upiId ||
+        data.gstNumber ||
+        data.panNumber ||
+        data.kycDocumentUrl
+    );
+    const nextKycStatus =
+      hasPayoutOrKyc && (current.kycStatus === 'PENDING' || current.kycStatus === 'REJECTED')
+        ? 'SUBMITTED'
+        : current.kycStatus;
+
     const seller = await prisma.seller.update({
       where: { id: sellerId },
-      data,
+      data: {
+        ...data,
+        kycStatus: nextKycStatus,
+      },
     });
     res.json({
       seller: {
@@ -1153,7 +1235,13 @@ router.get(
     const [seller, unsettledItems, history] = await Promise.all([
       prisma.seller.findUniqueOrThrow({
         where: { id: sellerId },
-        select: { id: true, storeName: true, commissionRate: true },
+        select: {
+          id: true,
+          storeName: true,
+          commissionRate: true,
+          kycStatus: true,
+          kycNotes: true,
+        },
       }),
       prisma.orderItem.findMany({
         where: {
@@ -1224,6 +1312,8 @@ router.get(
       summary: {
         holdDays: SETTLEMENT_HOLD_DAYS,
         commissionRate: Number(seller.commissionRate),
+        kycStatus: seller.kycStatus,
+        kycNotes: seller.kycNotes,
         dueAmount: Number(dueAmount.toFixed(2)),
         dueItemCount: dueItems.length,
         upcomingAmount: Number(upcomingAmount.toFixed(2)),

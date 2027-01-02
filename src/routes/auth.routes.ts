@@ -8,8 +8,11 @@ import { prisma } from '../lib/prisma';
 import { asyncHandler } from '../utils/asyncHandler';
 import { clearAuthCookie, setAuthCookie, signAuthToken } from '../utils/jwt';
 import { authenticate } from '../middleware/auth';
+import { authLimiter, emailActionLimiter } from '../middleware/rateLimit';
 import { HttpError } from '../middleware/errorHandler';
 import { toSlug } from '../utils/slug';
+import { consumeAuthToken, createAuthToken } from '../utils/authTokens';
+import { sendPasswordResetEmail, sendVerificationEmail } from '../services/email.service';
 
 const router = Router();
 
@@ -24,6 +27,8 @@ const userSelect = {
   state: true,
   postalCode: true,
   country: true,
+  emailVerified: true,
+  emailVerifiedAt: true,
   createdAt: true,
   seller: {
     select: {
@@ -94,8 +99,26 @@ const passwordSchema = z.object({
   newPassword: z.string().min(6, 'New password must be at least 6 characters').max(100),
 });
 
+const checkEmailSchema = z.object({
+  email: z.string().trim().email('Valid email required').toLowerCase(),
+});
+
+router.post(
+  '/check-email',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const { email } = checkEmailSchema.parse(req.body);
+    const existing = await prisma.user.findUnique({
+      where: { email },
+      select: { id: true },
+    });
+    res.json({ exists: Boolean(existing) });
+  })
+);
+
 router.post(
   '/register',
+  authLimiter,
   asyncHandler(async (req, res) => {
     const data = registerSchema.parse(req.body);
 
@@ -118,12 +141,19 @@ router.post(
     const token = signAuthToken({ userId: user.id, email: user.email, role: user.role });
     setAuthCookie(res, token);
 
+    void createAuthToken(user.id, 'EMAIL_VERIFICATION', 24 * 60)
+      .then((verifyToken) =>
+        sendVerificationEmail({ to: user.email, name: user.name, token: verifyToken })
+      )
+      .catch((err) => console.error('[Verify Email Queue Error]', err));
+
     res.status(201).json({ user: serializeUser(user), token });
   })
 );
 
 router.post(
   '/register-seller',
+  authLimiter,
   asyncHandler(async (req, res) => {
     const data = registerSellerSchema.parse(req.body);
 
@@ -190,12 +220,19 @@ router.post(
     });
     setAuthCookie(res, token);
 
+    void createAuthToken(user.id, 'EMAIL_VERIFICATION', 24 * 60)
+      .then((verifyToken) =>
+        sendVerificationEmail({ to: user.email, name: user.name, token: verifyToken })
+      )
+      .catch((err) => console.error('[Seller Verify Email Queue Error]', err));
+
     res.status(201).json({ user: serializeUser(user), token });
   })
 );
 
 router.post(
   '/login',
+  authLimiter,
   asyncHandler(async (req, res) => {
     const data = loginSchema.parse(req.body);
 
@@ -262,6 +299,7 @@ const googleLoginSchema = z.object({
 
 router.post(
   '/google',
+  authLimiter,
   asyncHandler(async (req, res) => {
     const { credential } = googleLoginSchema.parse(req.body);
 
@@ -313,10 +351,18 @@ router.post(
           email,
           passwordHash,
           role: 'CUSTOMER',
+          emailVerified: true,
+          emailVerifiedAt: new Date(),
         },
         select: { ...userSelect, isActive: true },
       });
       user = created;
+    } else if (!user.emailVerified) {
+      user = await prisma.user.update({
+        where: { id: user.id },
+        data: { emailVerified: true, emailVerifiedAt: new Date() },
+        select: { ...userSelect, isActive: true },
+      });
     }
 
     const { isActive: _isActive, ...safeUser } = user;
@@ -393,6 +439,111 @@ router.put(
     });
 
     res.json({ message: 'Password updated successfully' });
+  })
+);
+
+const forgotPasswordSchema = z.object({
+  email: z.string().trim().email('Valid email required').toLowerCase(),
+});
+
+router.post(
+  '/forgot-password',
+  emailActionLimiter,
+  asyncHandler(async (req, res) => {
+    const { email } = forgotPasswordSchema.parse(req.body);
+    const user = await prisma.user.findUnique({
+      where: { email },
+      select: { id: true, name: true, email: true, isActive: true },
+    });
+
+    if (user && user.isActive) {
+      const resetToken = await createAuthToken(user.id, 'PASSWORD_RESET', 60);
+      await sendPasswordResetEmail({
+        to: user.email,
+        name: user.name,
+        token: resetToken,
+      });
+    }
+
+    // Always return identical message to prevent email enumeration
+    res.json({
+      message: 'If an account exists with that email, we have sent a password reset link.',
+    });
+  })
+);
+
+const resetPasswordSchema = z.object({
+  token: z.string().trim().min(16, 'Invalid reset token'),
+  newPassword: z.string().min(6, 'Password must be at least 6 characters').max(100),
+});
+
+router.post(
+  '/reset-password',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const { token, newPassword } = resetPasswordSchema.parse(req.body);
+    const userId = await consumeAuthToken(token, 'PASSWORD_RESET');
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+
+    await prisma.user.update({
+      where: { id: userId },
+      data: { passwordHash },
+    });
+
+    res.json({ message: 'Your password has been reset. You can now sign in.' });
+  })
+);
+
+const verifyEmailSchema = z.object({
+  token: z.string().trim().min(16, 'Invalid verification token'),
+});
+
+router.post(
+  '/verify-email',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const { token } = verifyEmailSchema.parse(req.body);
+    const userId = await consumeAuthToken(token, 'EMAIL_VERIFICATION');
+
+    const user = await prisma.user.update({
+      where: { id: userId },
+      data: {
+        emailVerified: true,
+        emailVerifiedAt: new Date(),
+      },
+      select: userSelect,
+    });
+
+    res.json({ message: 'Email verified successfully.', user: serializeUser(user) });
+  })
+);
+
+router.post(
+  '/resend-verification',
+  authenticate,
+  emailActionLimiter,
+  asyncHandler(async (req, res) => {
+    const user = await prisma.user.findUnique({
+      where: { id: req.user!.id },
+      select: { id: true, name: true, email: true, emailVerified: true },
+    });
+
+    if (!user) {
+      throw new HttpError(404, 'User not found');
+    }
+    if (user.emailVerified) {
+      res.json({ message: 'Your email is already verified.' });
+      return;
+    }
+
+    const verifyToken = await createAuthToken(user.id, 'EMAIL_VERIFICATION', 24 * 60);
+    await sendVerificationEmail({
+      to: user.email,
+      name: user.name,
+      token: verifyToken,
+    });
+
+    res.json({ message: 'Verification link sent. Please check your inbox.' });
   })
 );
 

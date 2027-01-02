@@ -177,6 +177,48 @@ router.get(
 );
 
 router.get(
+  '/reviews/highlights',
+  asyncHandler(async (_req, res) => {
+    const reviews = await prisma.review.findMany({
+      where: {
+        rating: { gte: 4 },
+        comment: { not: null },
+        product: {
+          isActive: true,
+          OR: [{ sellerId: null }, { seller: { status: 'APPROVED' } }],
+        },
+      },
+      orderBy: [{ rating: 'desc' }, { createdAt: 'desc' }],
+      take: 6,
+      include: {
+        user: { select: { name: true, city: true } },
+        product: { select: { id: true, name: true, slug: true, imageUrl: true } },
+      },
+    });
+
+    // Deduplicate by product so highlights showcase 3 distinct items
+    const seen = new Set<number>();
+    const highlights = [];
+    for (const r of reviews) {
+      if (!r.comment?.trim() || seen.has(r.product.id)) continue;
+      seen.add(r.product.id);
+      highlights.push({
+        id: r.id,
+        rating: r.rating,
+        comment: r.comment,
+        createdAt: r.createdAt,
+        reviewerName: r.user.name,
+        reviewerCity: r.user.city,
+        product: r.product,
+      });
+      if (highlights.length >= 3) break;
+    }
+
+    res.json({ reviews: highlights });
+  })
+);
+
+router.get(
   '/:slug',
   asyncHandler(async (req, res) => {
     const slug = String(req.params.slug);
