@@ -94,12 +94,22 @@ router.get(
       where.stock = { gt: 0 };
     }
 
-    if (minPrice !== undefined && !Number.isNaN(minPrice)) {
+    if (minPrice !== undefined) {
+      if (Number.isNaN(minPrice) || minPrice < 0) {
+        throw new HttpError(400, 'Minimum price must be a non-negative number');
+      }
       where.price = { ...(where.price as Prisma.DecimalFilter), gte: minPrice };
     }
 
-    if (maxPrice !== undefined && !Number.isNaN(maxPrice)) {
+    if (maxPrice !== undefined) {
+      if (Number.isNaN(maxPrice) || maxPrice < 0) {
+        throw new HttpError(400, 'Maximum price must be a non-negative number');
+      }
       where.price = { ...(where.price as Prisma.DecimalFilter), lte: maxPrice };
+    }
+
+    if (minPrice !== undefined && maxPrice !== undefined && minPrice > maxPrice) {
+      throw new HttpError(400, 'Minimum price cannot be greater than maximum price');
     }
 
     let orderBy: Prisma.ProductOrderByWithRelationInput = { createdAt: 'desc' };

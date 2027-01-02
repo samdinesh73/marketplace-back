@@ -20,13 +20,13 @@ router.get(
         seller: { select: { id: true, storeName: true, storeSlug: true, status: true } },
       },
       orderBy: [{ sellerId: 'asc' }, { discountValue: 'desc' }],
-      take: 12,
+      take: 30,
     });
 
     const active = coupons
       .filter((c) => c.maxUses === null || c.usedCount < c.maxUses)
       .filter((c) => !c.seller || c.seller.status === 'APPROVED')
-      .slice(0, 4)
+      .slice(0, 20)
       .map((c) => ({
         id: c.id,
         code: c.code,
@@ -35,6 +35,7 @@ router.get(
         discountValue: Number(c.discountValue),
         minOrderAmount: Number(c.minOrderAmount),
         expiresAt: c.expiresAt,
+        sellerId: c.sellerId,
         sellerStoreName: c.seller?.storeName ?? null,
         sellerStoreSlug: c.seller?.storeSlug ?? null,
       }));
